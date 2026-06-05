@@ -1,0 +1,13 @@
+runpod
+
+torch
+
+torchaudio
+
+chatterbox-tts
+
+soundfile
+
+requests
+
+google-cloud-storage
