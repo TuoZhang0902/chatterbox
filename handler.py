@@ -1,162 +1,115 @@
 import os
-import tempfile
-from urllib.parse import urlparse
+import subprocess
+import threading
+import time
+import gc
 
-import numpy as np
-import requests
-import runpod
 import torch
-import soundfile as sf
-from google.cloud import storage
+import runpod
 
-from chatterbox.tts import ChatterboxTTS
+from config import (
+    DEFAULT_SIGNED_URL_EXPIRATION_SECONDS,
+    setup_google_credentials,
+)
+from gcs_utils import GCSStorage
+from tts_service import ChatterboxService
 
 
-def setup_google_credentials():
-    """
-    RunPod 不是 GCP 环境，所以需要从环境变量读取 service account JSON。
+def print_gpu_debug(prefix):
+    print(f"===== GPU DEBUG: {prefix} =====", flush=True)
 
-    RunPod Environment Variables 里需要有：
-    GOOGLE_APPLICATION_CREDENTIALS_JSON={{ RUNPOD_SECRET_gcp_credentials_json }}
-    """
-    credentials_json = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS_JSON")
+    if torch.cuda.is_available():
+        print("CUDA available: True", flush=True)
+        print("GPU name:", torch.cuda.get_device_name(0), flush=True)
+        print(
+            "torch allocated GB:",
+            round(torch.cuda.memory_allocated(0) / 1024**3, 2),
+            flush=True,
+        )
+        print(
+            "torch reserved GB:",
+            round(torch.cuda.memory_reserved(0) / 1024**3, 2),
+            flush=True,
+        )
+    else:
+        print("CUDA available: False", flush=True)
 
-    if credentials_json:
-        credentials_path = "/tmp/gcp-service-account.json"
-
-        with open(credentials_path, "w") as f:
-            f.write(credentials_json)
-
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = credentials_path
+    try:
+        result = subprocess.run(
+            ["nvidia-smi"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        print(result.stdout, flush=True)
+        if result.stderr:
+            print("nvidia-smi stderr:", result.stderr, flush=True)
+    except Exception as e:
+        print("nvidia-smi failed:", str(e), flush=True)
 
 
 setup_google_credentials()
 
+storage_service = GCSStorage()
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-print(f"Loading Chatterbox model on {DEVICE}...")
-model = ChatterboxTTS.from_pretrained(device=DEVICE)
-print("Model loaded.")
+print_gpu_debug("before ChatterboxService")
+tts_service = ChatterboxService()
+print_gpu_debug("after ChatterboxService")
 
 
-def parse_gcs_uri(gcs_uri: str):
+# Max number of requests allowed to run inside ONE worker at the same time.
+#
+# Start from 1. Then slowly test:
+# MAX_CONCURRENT_REQUESTS_PER_WORKER=2
+# MAX_CONCURRENT_REQUESTS_PER_WORKER=3
+#
+# Do not jump directly to 5 for GPU TTS.
+MAX_CONCURRENT_REQUESTS_PER_WORKER = int(
+    os.getenv("MAX_CONCURRENT_REQUESTS_PER_WORKER", "1")
+)
+
+gpu_semaphore = threading.Semaphore(MAX_CONCURRENT_REQUESTS_PER_WORKER)
+
+print(
+    f"MAX_CONCURRENT_REQUESTS_PER_WORKER={MAX_CONCURRENT_REQUESTS_PER_WORKER}",
+    flush=True,
+)
+
+
+def adjust_concurrency(current_concurrency):
     """
-    gs://bucket-name/path/to/file.wav
-    ->
-    bucket-name, path/to/file.wav
+    Tell RunPod how many jobs this worker is allowed to receive concurrently.
+
+    Example:
+    MAX_CONCURRENT_REQUESTS_PER_WORKER=1 -> one job at a time per worker
+    MAX_CONCURRENT_REQUESTS_PER_WORKER=2 -> up to two jobs at the same time per worker
     """
-    if not gcs_uri.startswith("gs://"):
-        raise ValueError("GCS uri must start with gs://")
-
-    parsed = urlparse(gcs_uri)
-    bucket_name = parsed.netloc
-    blob_name = parsed.path.lstrip("/")
-
-    if not bucket_name or not blob_name:
-        raise ValueError("Invalid GCS uri. Expected gs://bucket/path/file.wav")
-
-    return bucket_name, blob_name
-
-
-def download_file_from_http_url(url: str, suffix=".wav") -> str:
-    """
-    下载公开的 https/http 参考音频。
-    """
-    response = requests.get(url, timeout=60)
-    response.raise_for_status()
-
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    temp_file.write(response.content)
-    temp_file.close()
-
-    return temp_file.name
-
-
-def download_file_from_gcs(gcs_uri: str, suffix=".wav") -> str:
-    """
-    下载私有 GCS 参考音频。
-    需要 GOOGLE_APPLICATION_CREDENTIALS_JSON 有读取权限。
-    """
-    bucket_name, blob_name = parse_gcs_uri(gcs_uri)
-
-    client = storage.Client()
-    bucket = client.bucket(bucket_name)
-    blob = bucket.blob(blob_name)
-
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    temp_file.close()
-
-    blob.download_to_filename(temp_file.name)
-
-    return temp_file.name
-
-
-def download_reference_audio(source: str, suffix=".wav") -> str:
-    """
-    voice_url 支持两种格式：
-
-    1. gs://bucket/path/file.wav
-       用 GCS SDK 下载，适合私有用户音频。
-
-    2. https://example.com/file.wav
-       用 requests 下载，适合公开音频或 signed URL。
-    """
-    if source.startswith("gs://"):
-        return download_file_from_gcs(source, suffix=suffix)
-
-    if source.startswith("http://") or source.startswith("https://"):
-        return download_file_from_http_url(source, suffix=suffix)
-
-    raise ValueError("voice_url must start with gs://, http://, or https://")
-
-
-def normalize_audio_array(wav):
-    """
-    把 Chatterbox 输出整理成 soundfile 可以写入的 numpy audio array。
-    """
-    if isinstance(wav, torch.Tensor):
-        wav = wav.detach().cpu().float().numpy()
-
-    wav = np.asarray(wav, dtype=np.float32)
-
-    # Chatterbox 可能返回 [1, T] 或 [T]
-    wav = np.squeeze(wav)
-
-    # 防止 NaN / inf
-    wav = np.nan_to_num(wav)
-
-    # 音频安全范围
-    wav = np.clip(wav, -1.0, 1.0)
-
-    return wav
-
-
-def upload_file_to_gcs(local_path: str, output_uri: str) -> int:
-    """
-    把 RunPod 本地生成的 wav 上传到 GCS。
-    返回文件大小 size_bytes。
-    """
-    bucket_name, blob_name = parse_gcs_uri(output_uri)
-
-    client = storage.Client()
-    bucket = client.bucket(bucket_name)
-    blob = bucket.blob(blob_name)
-
-    blob.upload_from_filename(
-        local_path,
-        content_type="audio/wav"
+    print(
+        f"adjust_concurrency called: "
+        f"current_concurrency={current_concurrency}, "
+        f"target={MAX_CONCURRENT_REQUESTS_PER_WORKER}",
+        flush=True,
     )
-
-    return os.path.getsize(local_path)
+    return MAX_CONCURRENT_REQUESTS_PER_WORKER
 
 
 def handler(job):
+    job_id = job.get("id", "unknown")
     job_input = job.get("input", {})
 
     text = job_input.get("text")
     voice_url = job_input.get("voice_url")
     output_uri = job_input.get("output_uri")
+
+    language = job_input.get("language")
+    exaggeration = job_input.get("exaggeration", 0.6)
+    cfg_weight = job_input.get("cfg_weight", 0.4)
+
+    return_download_url = job_input.get("return_download_url", True)
+    signed_url_expiration_seconds = job_input.get(
+        "signed_url_expiration_seconds",
+        DEFAULT_SIGNED_URL_EXPIRATION_SECONDS,
+    )
 
     if not text:
         return {"error": "Missing required field: text"}
@@ -173,49 +126,121 @@ def handler(job):
     reference_audio_path = None
     output_path = None
 
+    start_time = time.time()
+
+    print(
+        f"[{job_id}] START "
+        f"thread={threading.get_ident()} "
+        f"time={start_time}",
+        flush=True,
+    )
+
+    print(
+        f"[{job_id}] waiting for GPU slot "
+        f"max_concurrency={MAX_CONCURRENT_REQUESTS_PER_WORKER} "
+        f"thread={threading.get_ident()} "
+        f"time={time.time()}",
+        flush=True,
+    )
+
     try:
-        # 1. 下载参考音频
-        reference_audio_path = download_reference_audio(voice_url)
+        with gpu_semaphore:
+            acquired_time = time.time()
 
-        # 2. 用 Chatterbox 生成语音
-        exaggeration = job_input.get("exaggeration", 0.7)
-        cfg_weight = job_input.get("cfg_weight", 0.3)
+            print(
+                f"[{job_id}] acquired GPU slot "
+                f"wait_seconds={round(acquired_time - start_time, 2)} "
+                f"thread={threading.get_ident()} "
+                f"time={acquired_time}",
+                flush=True,
+            )
 
-        wav = model.generate(
-            text,
-            audio_prompt_path=reference_audio_path,
-            exaggeration=exaggeration,
-            cfg_weight=cfg_weight
-        )
+            reference_audio_path = storage_service.download_reference_audio(voice_url)
 
-        sample_rate = getattr(model, "sr", 24000)
-        wav_np = normalize_audio_array(wav)
+            print_gpu_debug(f"before generate job={job_id}")
 
-        # 3. 写成本地临时 wav
-        output_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-        output_path = output_file.name
-        output_file.close()
+            with torch.inference_mode():
+                output_path, sample_rate = tts_service.generate_to_file(
+                    text=text,
+                    reference_audio_path=reference_audio_path,
+                    exaggeration=exaggeration,
+                    cfg_weight=cfg_weight,
+                    language=language,
+                )
 
-        sf.write(output_path, wav_np, sample_rate, format="WAV")
+            print_gpu_debug(f"after generate job={job_id}")
 
-        # 4. 上传到 GCS
-        size_bytes = upload_file_to_gcs(output_path, output_uri)
+            size_bytes = storage_service.upload_file(output_path, output_uri)
 
-        # 5. 返回和原 GCP service 一致的结构
-        return {
-            "uri": output_uri,
-            "size_bytes": size_bytes
-        }
+            result = {
+                "version": "v0.13-concurrency-1",
+                "uri": output_uri,
+                "size_bytes": size_bytes,
+                "sample_rate": sample_rate,
+                "max_concurrent_requests_per_worker": MAX_CONCURRENT_REQUESTS_PER_WORKER,
+            }
+
+            if return_download_url:
+                result["download_url"] = storage_service.generate_signed_url(
+                    output_uri,
+                    expiration_seconds=signed_url_expiration_seconds,
+                )
+
+            print(
+                f"[{job_id}] released GPU slot "
+                f"gpu_seconds={round(time.time() - acquired_time, 2)} "
+                f"total_seconds={round(time.time() - start_time, 2)}",
+                flush=True,
+            )
+
+            return result
 
     except Exception as e:
+        print(
+            f"[{job_id}] ERROR error={str(e)}",
+            flush=True,
+        )
         return {"error": str(e)}
 
     finally:
         if reference_audio_path and os.path.exists(reference_audio_path):
-            os.remove(reference_audio_path)
+            try:
+                os.remove(reference_audio_path)
+            except Exception as e:
+                print(
+                    f"[{job_id}] Failed to remove reference_audio_path: {e}",
+                    flush=True,
+                )
 
         if output_path and os.path.exists(output_path):
-            os.remove(output_path)
+            try:
+                os.remove(output_path)
+            except Exception as e:
+                print(
+                    f"[{job_id}] Failed to remove output_path: {e}",
+                    flush=True,
+                )
+
+        gc.collect()
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+
+        print_gpu_debug(f"after cleanup job={job_id}")
+
+        print(
+            f"[{job_id}] END "
+            f"thread={threading.get_ident()} "
+            f"total_seconds={round(time.time() - start_time, 2)} "
+            f"time={time.time()}",
+            flush=True,
+        )
 
 
-runpod.serverless.start({"handler": handler})
+runpod.serverless.start(
+    {
+        "handler": handler,
+        "concurrency_modifier": adjust_concurrency,
+    }
+)
